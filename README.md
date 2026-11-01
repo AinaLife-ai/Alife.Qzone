@@ -127,6 +127,22 @@ QQ空间插件（完整移植并对齐 [KiraAI_qzone_plugin](https://github.com/
 <details>
 <summary>点开查看历史版本（默认折叠）</summary>
 
+### 5.0.2（2026-11-01）
+
+**适配 Alife v5.2.1 的新语言模型 API（修用户实测 CS0023）**
+
+- **现场错误**：`QzoneModule.cs(743,32): error CS0023: Operator '?' cannot be applied to operand of type 'ChatResult'`
+- **根因**：Alife **v5.2.1**（commit `45a8685`）把
+  `ILanguageModel.ChatStreamingAsync` 的返回值从 `Task<string>` 改成 **`Task<ChatResult>`**，
+  旧代码 `response?.Trim()` 直接对 `ChatResult` 用 `?.` ⇒ 编译失败。
+- **修复**：改为**反射调用** `ChatStreamingAsync`，兼容三种返回形态：
+  - `Task<string>`（v5.1 及更早）
+  - `Task<ChatResult>`（v5.2.1）
+  - 同步返回 / `ValueTask<T>`
+  文本统一从 `string` 或 `ChatResult.AIMessage` 提取（并兜底 `AiMessage/Message/Content` 属性或字段）。
+- **真实编译**：直接引用 Alife **v5.2.1**（`0707f04`）的 Foundation/Framework/FunctionCaller/QChat 工程，**0 error**（`--no-incremental` 全量重编译）。
+- **验证**：真值表 **92/92**（新增 K3 `Task<ChatResult>`、K4 `Task<string>` 返回兼容）。
+
 ### 5.0.1（2026-10-27）
 
 **最新框架 v5.1.0 真实编译 + 运行时健壮性审计**

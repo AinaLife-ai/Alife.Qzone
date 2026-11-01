@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -739,8 +740,10 @@ public class QzoneModule(
             if (!string.IsNullOrEmpty(systemPrompt))
                 thread.ChatHistory.AddSystemMessage(systemPrompt);
             thread.ChatHistory.AddUserMessage(prompt);
-            var response = await model.ChatStreamingAsync(thread);
-            var text = response?.Trim() ?? "";
+            // 不同 Alife 版本的 ChatStreamingAsync 返回类型不一致：
+            //   仓库 57bee71 是 Task<string>；用户实测安装版是 Task<ChatResult>。
+            // 这里用反射调用并按 string / AIMessage 取值，避免按某个版本编译就 CS0023。
+            var text = await InvokeChatStreamingAsync(model, thread);
             if (string.IsNullOrEmpty(text))
                 logger.LogWarning("LLM 返回为空（本轮内容未生成，任务可能空转）");
             return text;
@@ -750,6 +753,69 @@ public class QzoneModule(
             logger.LogError(e, "LLM 调用失败");
             return "";
         }
+    }
+
+    /// <summary>
+    /// 版本无关地调用 ILanguageModel.ChatStreamingAsync：
+    /// 兼容 Task&lt;string&gt;（仓库源码）与 Task&lt;ChatResult&gt;（用户安装版），也兼容 ValueTask。
+    /// </summary>
+    private static async Task<string> InvokeChatStreamingAsync(object model, ChatHistoryAgentThread thread)
+    {
+        MethodInfo? method = model.GetType().GetMethod("ChatStreamingAsync", BindingFlags.Public | BindingFlags.Instance);
+        if (method == null)
+            method = model.GetType().GetInterfaces()
+                .SelectMany(i => i.GetMethods())
+                .FirstOrDefault(m => m.Name == "ChatStreamingAsync");
+        if (method == null) return "";
+
+        ParameterInfo[] ps = method.GetParameters();
+        object?[] args = new object?[ps.Length];
+        for (int i = 0; i < ps.Length; i++)
+        {
+            if (i == 0) { args[i] = thread; continue; }
+            Type pt = ps[i].ParameterType;
+            args[i] = ps[i].HasDefaultValue && ps[i].DefaultValue != null
+                ? ps[i].DefaultValue
+                : (pt.IsValueType ? Activator.CreateInstance(pt) : null);
+        }
+
+        object? call = method.Invoke(model, args);
+        object? result = null;
+        if (call is Task task)
+        {
+            await task.ConfigureAwait(false);
+            result = task.GetType().GetProperty("Result")?.GetValue(task);
+        }
+        else if (call != null)
+        {
+            MethodInfo? asTask = call.GetType().GetMethod("AsTask", Type.EmptyTypes);
+            if (asTask?.Invoke(call, null) is Task vt)
+            {
+                await vt.ConfigureAwait(false);
+                result = vt.GetType().GetProperty("Result")?.GetValue(vt)
+                         ?? call.GetType().GetProperty("Result")?.GetValue(call);
+            }
+            else
+            {
+                result = call;   // 同步返回（某些版本可能直接返回 ChatResult）
+            }
+        }
+
+        return ExtractLlmText(result);
+    }
+
+    private static string ExtractLlmText(object? result)
+    {
+        if (result == null) return "";
+        if (result is string s) return s.Trim();
+        Type t = result.GetType();
+        foreach (string name in new[] { "AIMessage", "AiMessage", "Message", "Content" })
+        {
+            object? val = t.GetProperty(name)?.GetValue(result) ?? t.GetField(name)?.GetValue(result);
+            if (val is string text) return text.Trim();
+        }
+        string? fallback = result.ToString();
+        return string.IsNullOrWhiteSpace(fallback) ? "" : fallback.Trim();
     }
 
     // ==================== 发送者/场合识别（结构化优先，历史正则兜底） ====================
