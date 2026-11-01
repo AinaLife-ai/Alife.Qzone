@@ -70,7 +70,7 @@ QQ空间插件（完整移植并对齐 [KiraAI_qzone_plugin](https://github.com/
 
 将插件文件夹放入 Alife 的 `Plugins` 目录，同步环境后启用模块即可。
 
-依赖：`Alife.Function.FunctionCaller`、`Alife.Function.QChat`（自动获取Cookie需要）、`Alife.Function.AIModelUtility`（识图）。
+依赖：`Alife.Function.FunctionCaller`、`Alife.Function.QChat`（自动获取Cookie需要）、`Alife.Function.Vision`（识图，5.1 起接口迁到这里）。
 
 ## 权限设计
 
@@ -126,6 +126,16 @@ QQ空间插件（完整移植并对齐 [KiraAI_qzone_plugin](https://github.com/
 
 <details>
 <summary>点开查看历史版本（默认折叠）</summary>
+
+### 5.0.1（2026-10-27）
+
+**最新框架 v5.1.0 真实编译 + 运行时健壮性审计**
+
+- **真实框架编译**：直接引用 Alife v5.1.0（`57bee71`）的 `Alife.Foundation` / `Alife.Framework` / `Alife.Function.FunctionCaller` / `Alife.Function.QChat` 工程编译，**0 error**（Vision 用与官方签名一致的 `IVisionModel` 接口桩；官方 Vision 工程是 Windows 专用）。
+- **OneBot 客户端重建自愈**：`OnUpdate` 每 5s 检查 `QChatService.oneBotClient` 是否被重建；变了就自动换订阅（此前只在 `OnStart` 订阅一次，重连后图片登记/发送者识别会静默失效）。
+- **`GetClient` 兼容字段改名**：先按 `oneBotClient` 找，找不到再按 `OneBotClient` 类型兜底。
+- **空引用加固**：`OnDestroy` 时 `_httpClient?.Dispose()`；`CallLlmAsync` 先判 `ChatBot.LanguageModel != null`，未配置模型不再 NRE。
+- **验证**：真值表 **90/90**（新增 K1/K2：初始订阅、客户端重建后自动换订阅）。
 
 ### 5.0.0（2026-10-24）
 

@@ -255,8 +255,11 @@ public class QzoneModule(
 
     private OneBotClient? GetClient()
     {
-        var field = typeof(QChatService).GetField("oneBotClient",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var field = typeof(QChatService).GetField("oneBotClient", flags)
+            ?? typeof(QChatService).GetFields(flags)
+                .FirstOrDefault(f => typeof(OneBotClient).IsAssignableFrom(f.FieldType));
         return field?.GetValue(qChatService) as OneBotClient;
     }
 
@@ -292,6 +295,8 @@ public class QzoneModule(
     // D：OneBot 事件线程写、任务线程读 ⇒ 必须并发安全（此前是普通 Dictionary）
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long UserId, DateTime Time)> _lastSenderBySource = new();
     private bool _eventSubscribed;
+    private OneBotClient? _subscribedClient;
+    private DateTime _lastClientCheck = DateTime.MinValue;
 
     private class ImageEntry
     {
@@ -724,11 +729,17 @@ public class QzoneModule(
     {
         try
         {
+            var model = ChatBot.LanguageModel;
+            if (model == null)
+            {
+                logger.LogWarning("未配置语言模型，跳过本轮流式调用");
+                return "";
+            }
             var thread = new ChatHistoryAgentThread();
             if (!string.IsNullOrEmpty(systemPrompt))
                 thread.ChatHistory.AddSystemMessage(systemPrompt);
             thread.ChatHistory.AddUserMessage(prompt);
-            var response = await ChatBot.LanguageModel.ChatStreamingAsync(thread);
+            var response = await model.ChatStreamingAsync(thread);
             var text = response?.Trim() ?? "";
             if (string.IsNullOrEmpty(text))
                 logger.LogWarning("LLM 返回为空（本轮内容未生成，任务可能空转）");
@@ -803,19 +814,51 @@ public class QzoneModule(
 
     private void TrySubscribeOneBotEvents()
     {
-        if (_eventSubscribed) return;
         try
         {
             var client = GetClient();
             if (client == null) return;
-            client.EventReceived += OnOneBotEvent;
-            _eventSubscribed = true;
-            logger.LogInformation("已订阅 OneBot 实时事件（图片登记/发送者识别）");
+            AttachClient(client);
         }
         catch (Exception e)
         {
             logger.LogDebug(e, "订阅 OneBot 事件失败");
         }
+    }
+
+    /// <summary>幂等挂接；QChat 重连/重建 OneBotClient 后必须换到新实例，否则图片登记/发送者识别静默失效。</summary>
+    private void AttachClient(OneBotClient client)
+    {
+        if (_eventSubscribed && ReferenceEquals(client, _subscribedClient)) return;
+        if (_subscribedClient != null)
+        {
+            try { _subscribedClient.EventReceived -= OnOneBotEvent; } catch { }
+        }
+        client.EventReceived -= OnOneBotEvent;   // 幂等：先摘再挂
+        client.EventReceived += OnOneBotEvent;
+        _subscribedClient = client;
+        _eventSubscribed = true;
+        logger.LogInformation("已订阅 OneBot 实时事件（图片登记/发送者识别）");
+    }
+
+    protected override Task OnUpdate()
+    {
+        // 客户端可能因重连被重建；OnStart 只跑一次，这里每 5s 兜底检查一次
+        if (DateTime.Now - _lastClientCheck > TimeSpan.FromSeconds(5))
+        {
+            _lastClientCheck = DateTime.Now;
+            try
+            {
+                var client = GetClient();
+                if (client != null)
+                    AttachClient(client);
+            }
+            catch (Exception e)
+            {
+                logger.LogDebug(e, "检查 OneBot 订阅失败（忽略）");
+            }
+        }
+        return Task.CompletedTask;
     }
 
     private void OnOneBotEvent(OneBotBaseEvent oneBotEvent)
@@ -1723,14 +1766,13 @@ public class QzoneModule(
         ChatBot.PokeSend -= OnPokeSendFilter;
         try
         {
-            var client = GetClient();
-            if (client != null && _eventSubscribed)
-                client.EventReceived -= OnOneBotEvent;
+            if (_subscribedClient != null && _eventSubscribed)
+                _subscribedClient.EventReceived -= OnOneBotEvent;
         }
         catch { }
         _cookieRefreshTimer?.Dispose();
         _scheduleTimer?.Dispose();
-        _httpClient.Dispose();
+        _httpClient?.Dispose();
         _state?.Save();
         return Task.CompletedTask;
     }
