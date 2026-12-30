@@ -15,7 +15,7 @@ QQ空间插件（完整移植并对齐 [KiraAI_qzone_plugin](https://github.com/
 - 回复评论（主评论锚定楼中线程 + QQ原生关系标记，ID+UIN 组合精确定位）
 - 删除说说/删除评论（h5 delcomment_ugc 双参数变体）
 - 查看访客记录（明细表格+今日/30天统计）
-- 图片识图（接入 Alife AIModelUtility 视觉模型，md5 全局持久缓存，命中零模型调用）
+- 图片识图（接入 Alife Vision 视觉模型，md5 全局持久缓存，命中零模型调用）
 - **近期图片清单（按需注入）**：默认只在**插件自己的定时发布任务那一轮**注入；只列**已识别**的图；也可随时主动调用 `QzoneImageManifest` 获取（详见下节）
 - 图片链接过期自动续命（get_msg 换新签名 URL）
 - **定时任务**：自动发布/自动评论/自动回复（cron 或 interval+抖动，黑名单时间段，60s 防抖，misfire 容错，**任务互斥防并发重复**）
@@ -126,6 +126,16 @@ QQ空间插件（完整移植并对齐 [KiraAI_qzone_plugin](https://github.com/
 
 <details>
 <summary>点开查看历史版本（默认折叠）</summary>
+
+### 5.0.3（2026-12-31）
+
+**适配 Alife v5.8.4 新 QChat 连接架构 + 热配置/长期运行加固**
+
+- **QChat v5.8 客户端获取**：`QChatService` 移除 `oneBotClient`，客户端在 `private QChatConnection connection.Active`。`GetClient()` 优先反射新字段，保留旧 `oneBotClient` 回退；支持 QChatService 实例热重载（从 `ChatActivity.Container.Instances` 取当前活动实例）。
+- **客户端生命周期**：QChat 重载/断开后自动退订旧客户端并换订阅新客户端；官方机器人后端无 OneBotClient 时安全返回 null，不空引用。
+- **热配置**：名单/作息黑名单随 `Configuration` 赋值即时刷新；定时任务与 Cookie 刷新定时器按新配置重建；其余实时读取字段继续热生效。
+- **内存/资源**：发送者表、图片登记表、URL→md5 映射定期清理；`QzoneState` 回复/描述缓存加硬上限；后台自愈/识图/评论回读任务随销毁取消；Cookie/定时器正确释放。
+- 验证：Alife v5.8.4 编译 **0 error**（仅框架传递 NU1903 警告）；Qzone 真值表 **94/94**（含新/旧 QChat 客户端桩各一轮、QChatService 热重载、名单热配置）。
 
 ### 5.0.2（2026-11-01）
 

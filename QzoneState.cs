@@ -94,7 +94,13 @@ public class QzoneState
     public void AddReplied(string key)
     {
         if (string.IsNullOrEmpty(key)) return;
-        lock (_lock) _repliedComments.Add(key);
+        lock (_lock)
+        {
+            _repliedComments.Add(key);
+            if (_repliedComments.Count > MaxRepliedCache * 2)
+                foreach (var old in _repliedComments.Take(_repliedComments.Count - MaxRepliedCache).ToList())
+                    _repliedComments.Remove(old);
+        }
     }
 
     /// <summary>该说说是否已评论过（P2：跨轮次/跨重启防重复评论）</summary>
@@ -304,6 +310,12 @@ public class QzoneState
             else
             {
                 _descCache[md5] = new DescCacheEntry { Desc = desc, Count = 1, LastSeen = now };
+            }
+            if (_descCache.Count > MaxDescCache * 2)
+            {
+                foreach (var old in _descCache.OrderBy(kv => kv.Value.LastSeen)
+                             .Take(_descCache.Count - MaxDescCache).Select(kv => kv.Key).ToList())
+                    _descCache.Remove(old);
             }
         }
     }

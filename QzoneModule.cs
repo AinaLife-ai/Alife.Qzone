@@ -218,7 +218,12 @@ public class QzoneModule(
     ChatBehaviour,
     IConfigurable<QzoneConfig>
 {
-    public QzoneConfig Configuration { get; set; } = null!;
+    private QzoneConfig _configuration = new();
+    public QzoneConfig Configuration
+    {
+        get => _configuration;
+        set { _configuration = value ?? new QzoneConfig(); ReloadConfig(); }
+    }
 
     // QChatService 未公开 OneBotClient（官方源码字段名 oneBotClient），通过反射获取（不修改官方代码）
     /// <summary>展开异常链（含 InnerException），SSL 失败时附带解决提示。</summary>
@@ -254,14 +259,53 @@ public class QzoneModule(
         return false;
     }
 
+    /// <summary>QChat 插件热重载后容器里会出现新的 QChatService 实例；优先取当前活动实例。</summary>
+    private QChatService GetCurrentQChatService()
+    {
+        try
+        {
+            var services = ChatActivity?.Container?.Instances.OfType<QChatService>().ToList() ?? new List<QChatService>();
+            foreach (var service in services)
+            {
+                try
+                {
+                    if (!service.DestroyCancellationToken.IsCancellationRequested)
+                        return service;
+                }
+                catch { }
+            }
+            if (services.Count > 0) return services[0];
+        }
+        catch { }
+        return qChatService;
+    }
+
     private OneBotClient? GetClient()
     {
         const System.Reflection.BindingFlags flags =
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var field = typeof(QChatService).GetField("oneBotClient", flags)
-            ?? typeof(QChatService).GetFields(flags)
-                .FirstOrDefault(f => typeof(OneBotClient).IsAssignableFrom(f.FieldType));
-        return field?.GetValue(qChatService) as OneBotClient;
+        try
+        {
+            QChatService qchat = GetCurrentQChatService();
+            Type type = qchat.GetType();
+            // QChat v5.8+：客户端在 private QChatConnection connection.Active
+            FieldInfo? connectionField = type.GetField("connection", flags);
+            object? connection = connectionField?.GetValue(qchat);
+            if (connection != null)
+            {
+                object? active = connection.GetType()
+                    .GetProperty("Active", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                    ?.GetValue(connection);
+                if (active is OneBotClient oneBot) return oneBot;
+                if (active != null) return null; // 官方机器人后端：没有 OneBotClient
+            }
+            // 旧版 QChat：oneBotClient 字段（或按类型名兜底）
+            var field = type.GetField("oneBotClient", flags)
+                ?? type.GetFields(flags)
+                    .FirstOrDefault(f => typeof(OneBotClient).IsAssignableFrom(f.FieldType));
+            return field?.GetValue(qchat) as OneBotClient;
+        }
+        catch { return null; }
     }
 
     private QzoneSession _session = null!;
@@ -279,6 +323,7 @@ public class QzoneModule(
     private readonly SemaphoreSlim _cookieRefreshLock = new(1, 1);
     private DateTime _lastCookieRefresh = DateTime.MinValue;
     private Timer? _cookieRefreshTimer;
+    private bool _started;
     private bool _initFailed;
     private bool _cookieHealing;      // 启动自愈窗口
     private int _healAttempts;
@@ -290,7 +335,7 @@ public class QzoneModule(
 
     // 图片注册表 sid -> entries
     private readonly Dictionary<string, List<ImageEntry>> _imageRegistry = new();
-    private readonly Dictionary<string, string> _urlMd5 = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _urlMd5 = new();
 
     // 实时消息上下文（结构化发送者识别，来自 OneBot 事件）
     // D：OneBot 事件线程写、任务线程读 ⇒ 必须并发安全（此前是普通 Dictionary）
@@ -298,6 +343,7 @@ public class QzoneModule(
     private bool _eventSubscribed;
     private OneBotClient? _subscribedClient;
     private DateTime _lastClientCheck = DateTime.MinValue;
+    private DateTime _lastCachePrune = DateTime.MinValue;
 
     private class ImageEntry
     {
@@ -623,12 +669,15 @@ public class QzoneModule(
         _cookieHealing = true;
         _healAttempts = 0;
         int[] delays = { 15, 30, 60, 120 };
+        CancellationToken lifetime = DestroyCancellationToken;
         _ = Task.Run(async () =>
         {
-            while (_healAttempts < delays.Length && _cookieHealing)
+            try
             {
-                await Task.Delay(TimeSpan.FromSeconds(delays[_healAttempts]));
-                if (!_cookieHealing) return;
+                while (_healAttempts < delays.Length && _cookieHealing && !lifetime.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(delays[_healAttempts]), lifetime);
+                    if (!_cookieHealing || lifetime.IsCancellationRequested) return;
                 _healAttempts++;
                 try
                 {
@@ -643,12 +692,14 @@ public class QzoneModule(
                     logger.LogDebug(e, "Cookie 自愈尝试失败（第 {N} 次）", _healAttempts);
                 }
             }
-            if (_cookieHealing)
-            {
-                _cookieHealing = false;
-                _initFailed = true;
-                logger.LogWarning("Cookie 后台自愈已耗尽重试次数，空间功能暂不可用（将在用即刷/周期刷新/失效自救时继续尝试）");
+                if (_cookieHealing)
+                {
+                    _cookieHealing = false;
+                    _initFailed = true;
+                    logger.LogWarning("Cookie 后台自愈已耗尽重试次数，空间功能暂不可用（将在用即刷/周期刷新/失效自救时继续尝试）");
+                }
             }
+            catch (OperationCanceledException) { }
         });
     }
 
@@ -918,13 +969,52 @@ public class QzoneModule(
                 var client = GetClient();
                 if (client != null)
                     AttachClient(client);
+                else if (_subscribedClient != null)
+                {
+                    try { _subscribedClient.EventReceived -= OnOneBotEvent; } catch { }
+                    _subscribedClient = null;
+                    _eventSubscribed = false;
+                }
             }
             catch (Exception e)
             {
                 logger.LogDebug(e, "检查 OneBot 订阅失败（忽略）");
             }
         }
+        PruneTransientCaches();
         return Task.CompletedTask;
+    }
+
+    /// <summary>清理长期不再活跃的发送者/图片登记/URL→md5 映射，避免多群多会话长跑时无界增长。</summary>
+    private void PruneTransientCaches()
+    {
+        DateTime now = DateTime.Now;
+        if (now - _lastCachePrune < TimeSpan.FromMinutes(1)) return;
+        _lastCachePrune = now;
+        try
+        {
+            foreach (var pair in _lastSenderBySource)
+                if (pair.Value.Time != default && now - pair.Value.Time > TimeSpan.FromDays(3))
+                    _lastSenderBySource.TryRemove(pair.Key, out _);
+
+            long cutoff = DateTimeOffset.UtcNow.AddDays(-3).ToUnixTimeSeconds();
+            lock (_imageRegistry)
+            {
+                foreach (var pair in _imageRegistry.ToList())
+                {
+                    pair.Value.RemoveAll(e => e.Time > 0 && e.Time < cutoff);
+                    if (pair.Value.Count == 0) _imageRegistry.Remove(pair.Key);
+                }
+            }
+
+            if (_urlMd5.Count > 2000)
+                foreach (string key in _urlMd5.Keys.Take(_urlMd5.Count - 1500).ToList())
+                    _urlMd5.TryRemove(key, out _);
+        }
+        catch (Exception e)
+        {
+            logger.LogDebug(e, "清理 Qzone 临时缓存失败（忽略）");
+        }
     }
 
     private void OnOneBotEvent(OneBotBaseEvent oneBotEvent)
@@ -1070,12 +1160,14 @@ public class QzoneModule(
         if (!string.IsNullOrEmpty(entry.Desc) || entry.DescPending) return;
         if (string.IsNullOrEmpty(entry.Url)) return;
         entry.DescPending = true;
+        CancellationToken lifetime = DestroyCancellationToken;
         _ = Task.Run(async () =>
         {
             try
             {
+                if (lifetime.IsCancellationRequested) return;
                 var desc = await DescribeImageUrlAsync(entry.Url!);
-                if (!string.IsNullOrEmpty(desc)) entry.Desc = desc;
+                if (!lifetime.IsCancellationRequested && !string.IsNullOrEmpty(desc)) entry.Desc = desc;
             }
             catch { }
             finally { entry.DescPending = false; }
@@ -1122,6 +1214,14 @@ public class QzoneModule(
 
     // ==================== 定时任务（cron/interval+抖动，60s防抖，作息黑名单） ====================
 
+    private void RebuildScheduledJobs()
+    {
+        _scheduleTimer?.Dispose();
+        _scheduleTimer = null;
+        _jobs.Clear();
+        SetupScheduledJobs();
+    }
+
     private void SetupScheduledJobs()
     {
         void AddJob(string name, string? expr, Func<Task> run)
@@ -1147,7 +1247,7 @@ public class QzoneModule(
     private async Task ScheduleTickAsync()
     {
         var now = DateTime.Now;
-        foreach (var job in _jobs)
+        foreach (var job in _jobs.ToList())
         {
             if (now < job.NextRun) continue;
             // misfire 容错：错过 300s 以内补跑，超过则跳到下一轮
@@ -1656,11 +1756,13 @@ public class QzoneModule(
         // 诊断模式：提交后回读确认（仅日志，不阻断）
         if (Configuration.CommentVerify)
         {
+            CancellationToken lifetime = DestroyCancellationToken;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(3));
+                    await Task.Delay(TimeSpan.FromSeconds(3), lifetime);
+                    if (lifetime.IsCancellationRequested) return;
                     var verify = await _api!.GetDetailAsync(post.Uin, post.Tid);
                     if (verify.Ok)
                     {
@@ -1706,6 +1808,32 @@ public class QzoneModule(
         }
     }
 
+    /// <summary>热配置：名单与作息黑名单随 Configuration 赋值即时刷新（其他字段多为实时读取）。</summary>
+    private void ReloadConfig()
+    {
+        _masterIds.Clear();
+        _blacklist.Clear();
+        _whitelist.Clear();
+        _blackoutTimes.Clear();
+        foreach (var id in (Configuration.MasterIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            _masterIds.Add(id);
+        foreach (var id in (Configuration.QzoneBlacklist ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            _blacklist.Add(id);
+        foreach (var id in (Configuration.QzoneWhitelist ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            _whitelist.Add(id);
+        foreach (var sched in (Configuration.BlackoutSchedules ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = sched.Split('-', 2);
+            if (parts.Length == 2 && TimeSpan.TryParse(parts[0].Trim(), out var start) && TimeSpan.TryParse(parts[1].Trim(), out var end))
+                _blackoutTimes.Add((start, end));
+        }
+        if (_started)
+        {
+            RebuildScheduledJobs();
+            RebuildCookieTimer();
+        }
+    }
+
     // ==================== 生命周期 ====================
 
     protected override Task OnAwake()
@@ -1718,18 +1846,7 @@ public class QzoneModule(
         };
         functionCaller.RegisterHandler(xmlHandler, DocumentMode.Implicit, DestroyCancellationToken);
 
-        foreach (var id in Configuration.MasterIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            _masterIds.Add(id);
-        foreach (var id in Configuration.QzoneBlacklist.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            _blacklist.Add(id);
-        foreach (var id in Configuration.QzoneWhitelist.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            _whitelist.Add(id);
-        foreach (var sched in Configuration.BlackoutSchedules.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var parts = sched.Split('-', 2);
-            if (parts.Length == 2 && TimeSpan.TryParse(parts[0].Trim(), out var start) && TimeSpan.TryParse(parts[1].Trim(), out var end))
-                _blackoutTimes.Add((start, end));
-        }
+        ReloadConfig();
 
         _state = new QzoneState(logger);
         _state.Load();
@@ -1785,27 +1902,11 @@ public class QzoneModule(
     protected override async Task OnStart()
     {
         // 全部模块 Awake 完毕（QChat 的 OneBotClient 已创建），订阅实时事件
+        _started = true;
         TrySubscribeOneBotEvents();
 
-        SetupScheduledJobs();
-
-        // Cookie 周期刷新（±10% 抖动，最小 300s）
-        var refreshInterval = ParseIntervalSeconds(Configuration.CookieRefreshInterval, "h");
-        if (Configuration.AutoRefreshCookie && refreshInterval > 0)
-        {
-            var interval = Math.Max(300, refreshInterval);
-            _cookieRefreshTimer = new Timer(_ =>
-            {
-                _ = RefreshCookieAsync(false);
-                // 每次触发后重排下次间隔（±10% 抖动）
-                try
-                {
-                    var jitter = interval * (0.9 + Random.Shared.NextDouble() * 0.2);
-                    _cookieRefreshTimer?.Change(TimeSpan.FromSeconds(jitter), TimeSpan.FromSeconds(jitter));
-                }
-                catch { }
-            }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(interval));
-        }
+        RebuildScheduledJobs();
+        RebuildCookieTimer();
 
         // 启动即尝试获取 Cookie；失败进入后台自愈（15/30/60/120s 递增重试，不判死）
         if (Configuration.AutoRefreshCookie)
@@ -1827,8 +1928,36 @@ public class QzoneModule(
         }
     }
 
+    /// <summary>Cookie 周期刷新（±10% 抖动，最小 300s）；热配置变化时重建定时器。</summary>
+    private void RebuildCookieTimer()
+    {
+        _cookieRefreshTimer?.Dispose();
+        _cookieRefreshTimer = null;
+        if (!Configuration.AutoRefreshCookie)
+        {
+            _cookieHealing = false;
+            return;
+        }
+        var refreshInterval = ParseIntervalSeconds(Configuration.CookieRefreshInterval, "h");
+        if (refreshInterval <= 0) return;
+        var interval = Math.Max(300, refreshInterval);
+        _cookieRefreshTimer = new Timer(_ =>
+        {
+            _ = RefreshCookieAsync(false);
+            // 每次触发后重排下次间隔（±10% 抖动）
+            try
+            {
+                var jitter = interval * (0.9 + Random.Shared.NextDouble() * 0.2);
+                _cookieRefreshTimer?.Change(TimeSpan.FromSeconds(jitter), TimeSpan.FromSeconds(jitter));
+            }
+            catch { }
+        }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(interval));
+    }
+
     protected override Task OnDestroy()
     {
+        _started = false;
+        _cookieHealing = false;
         ChatBot.PokeSend -= OnPokeSendFilter;
         try
         {
