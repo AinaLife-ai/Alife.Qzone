@@ -1149,7 +1149,8 @@ public static class QzoneParser
     /// HTTP 400（rkey 过期/签名失效）快速失败不重试，交由上层 get_msg 续命或降级；
     /// 其余失败每次重试前等 2s。全部失败返回 null。
     /// </summary>
-    public static async Task<byte[]?> DownloadImageAsync(string url, int maxRetries = 3, CancellationToken ct = default)
+    public static async Task<byte[]?> DownloadImageAsync(string url, int maxRetries = 3, CancellationToken ct = default,
+        Func<bool>? insecureSslProvider = null)
     {
         url = CleanUrl(url);
         if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return null;
@@ -1159,7 +1160,7 @@ public static class QzoneParser
             try
             {
                 var handler = new HttpClientHandler { SslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13 };
-                if (InsecureSslProvider?.Invoke() == true)
+                if ((insecureSslProvider ?? InsecureSslProvider)?.Invoke() == true)
                     handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
                 using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) }; // 对齐 Kira download_file 的 60s
                 http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
@@ -1197,7 +1198,7 @@ public static class QzoneParser
     /// 本地路径支持：正反斜杠、含空格目录、首尾引号、file:// URI；allowLocalPath 非空时做目录白名单校验。
     /// </summary>
     public static async Task<List<byte[]>> NormalizeImagesAsync(List<string> images, List<string>? errors = null,
-        Func<string, bool>? allowLocalPath = null, CancellationToken ct = default)
+        Func<string, bool>? allowLocalPath = null, CancellationToken ct = default, Func<bool>? insecureSslProvider = null)
     {
         errors ??= new List<string>();
         var result = new List<byte[]>();
@@ -1210,7 +1211,7 @@ public static class QzoneParser
             {
                 if (img.StartsWith("http://") || img.StartsWith("https://"))
                 {
-                    var data = await DownloadImageAsync(img, ct: ct);
+                    var data = await DownloadImageAsync(img, ct: ct, insecureSslProvider: insecureSslProvider);
                     if (data == null)
                     {
                         errors.Add($"图片下载失败（可能链接已过期）: {img[..Math.Min(80, img.Length)]}");

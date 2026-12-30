@@ -1617,7 +1617,7 @@ public class QzoneModule(
         if (string.IsNullOrEmpty(url)) return "";
         try
         {
-            var bytes = await QzoneParser.DownloadImageAsync(url);
+            var bytes = await QzoneParser.DownloadImageAsync(url, insecureSslProvider: () => Configuration.AllowInsecureSsl);
             if (bytes == null || bytes.Length == 0) return "";
             var md5 = Convert.ToHexString(MD5.HashData(bytes)).ToLower();
             _urlMd5[url] = md5;
@@ -1853,7 +1853,6 @@ public class QzoneModule(
 
         // 会话与传输层：Cookie 原地刷新，失效自救回调挂传输层
         _session = new QzoneSession(() => Configuration.CookiesStr);
-        QzoneParser.InsecureSslProvider = () => Configuration.AllowInsecureSsl;
         _httpClient = new QzoneHttpClient(Configuration.Timeout, logger, () => _session.GetCtx(),
             insecureSslProvider: () => Configuration.AllowInsecureSsl);
         _httpClient.OnAuthExpired = () => RefreshCookieAsync(force: true);
@@ -1874,7 +1873,7 @@ public class QzoneModule(
             }
             catch (Exception e) { logger.LogDebug(e, "落盘失败响应正文失败"); }
         };
-        _api = new QzoneApi(_session, _httpClient);
+        _api = new QzoneApi(_session, _httpClient, () => Configuration.AllowInsecureSsl);
 
         // 近期图片清单注入（PokeSend 过滤器，随 QQ 消息一并送达 AI）
         ChatBot.PokeSend += OnPokeSendFilter;

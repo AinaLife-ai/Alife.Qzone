@@ -35,11 +35,13 @@ public class QzoneApi
 
     private readonly QzoneHttpClient _client;
     private readonly QzoneSession _session;
+    private readonly Func<bool>? _insecureSslProvider;
 
-    public QzoneApi(QzoneSession session, QzoneHttpClient client)
+    public QzoneApi(QzoneSession session, QzoneHttpClient client, Func<bool>? insecureSslProvider = null)
     {
         _session = session;
         _client = client;
+        _insecureSslProvider = insecureSslProvider;
     }
 
     private QzoneContext Ctx => _session.GetCtx();
@@ -141,7 +143,7 @@ public class QzoneApi
         {
             var picBos = new List<string>();
             var richVals = new List<string>();
-            var imgs = await QzoneParser.NormalizeImagesAsync(images, downloadErrors, allowLocalPath, ct);
+            var imgs = await QzoneParser.NormalizeImagesAsync(images, downloadErrors, allowLocalPath, ct, _insecureSslProvider);
             if (imgs.Count == 0)
             {
                 if (allowImageDrop)
